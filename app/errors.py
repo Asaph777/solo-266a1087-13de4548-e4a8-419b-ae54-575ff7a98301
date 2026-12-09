@@ -8,13 +8,17 @@ class RejectError(Exception):
     committed state left untouched.  ``segment`` is 1-based; ``offset`` is the
     byte offset within the segment (logical decompressed offset for gzip
     members, physical file offset for raw segments and outer-level errors).
+    ``path`` is the archive-relative path of the offending entry, used by the
+    kernel-module validators.
     """
 
-    def __init__(self, reason, segment=None, offset=None, detail=None):
+    def __init__(self, reason, segment=None, offset=None, detail=None,
+                 path=None):
         self.reason = reason
         self.segment = segment
         self.offset = offset
         self.detail = detail
+        self.path = path
         super().__init__(reason)
 
     def to_dict(self):
@@ -23,6 +27,8 @@ class RejectError(Exception):
             d["segment"] = self.segment
         if self.offset is not None:
             d["offset"] = self.offset
+        if self.path is not None:
+            d["path"] = self.path
         if self.detail is not None:
             d["detail"] = self.detail
         return d

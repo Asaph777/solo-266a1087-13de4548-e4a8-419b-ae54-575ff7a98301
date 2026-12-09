@@ -24,11 +24,14 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 
+from . import elfmod
 from .errors import Conflict, Gone, NotFound, RejectError
 from .newc import parse_archive
 
 _PKG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_RELEASE_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 
@@ -37,6 +40,19 @@ def validate_pkg_id(pkg_id):
         raise NotFound("unknown_package",
                        "package id must match [A-Za-z0-9_-]{1,64}")
     return pkg_id
+
+
+def validate_release(release):
+    """Validate the ``release`` query parameter (used for 422 responses)."""
+    if release is None:
+        return None
+    if not isinstance(release, str) or not release:
+        raise RejectError("missing_release",
+                          detail="release must be a non-empty value")
+    if not _RELEASE_RE.match(release):
+        raise RejectError("bad_release", path=release,
+                          detail="release must match [A-Za-z0-9._-]{1,128}")
+    return release
 
 
 class ApplySink:
@@ -89,6 +105,10 @@ class ApplySink:
         adopted = self.store.adopt_blob(self.pkg_id, digest, tmp_path)
         if adopted:
             self._new_blobs.add(digest)
+            # Register immediately so release validation (which runs before
+            # the version commit) can resolve the blob size.  A rejected
+            # order removes the row again in rollback_blobs().
+            self.store.register_blob(self.pkg_id, digest, size)
         return digest
 
     # ---- parser sink interface ------------------------------------------
@@ -348,6 +368,10 @@ class Store:
         if not os.path.exists(path):
             with open(path, "wb"):
                 pass
+        self.register_blob(pkg_id, digest, size)
+
+    def register_blob(self, pkg_id, digest, size):
+        """Insert the blob metadata row if absent (refcount starts at 0)."""
         with self._db_lock:
             self._db.execute(
                 "INSERT OR IGNORE INTO blobs(pkg_id, blob_id, size, refcount)"
@@ -387,6 +411,49 @@ class Store:
                 raise NotFound("blob_missing", digest)
             self._blob_size_cache[key] = row["size"]
         return self._blob_size_cache[key]
+
+    # ---- kernel-module validation ---------------------------------------
+    def _module_tmp_path(self):
+        return self.tmp_path(
+            f"mod-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex}.bin")
+
+    def _validate_blob_as_module(self, pkg_id, path, blob_id, cfg):
+        """Validate one ``.ko`` / ``.ko.gz`` blob; returns (name, depends).
+
+        Plain ELF bodies are validated in place through bounded seeks/reads.
+        Gzip bodies are streamed into a scratch file under the decompression
+        ceiling first; the scratch file is always removed afterwards.  No
+        module body is ever held whole in memory.
+        """
+        release = path.split("/")[2]
+        size = self.blob_size(pkg_id, blob_id)
+        if size > cfg.max_module_bytes:
+            raise RejectError(
+                "module_too_large", path=path,
+                detail=f"{size} bytes > limit {cfg.max_module_bytes}")
+        if path.endswith(".ko.gz"):
+            tmp = self._module_tmp_path()
+            try:
+                with self.open_blob(pkg_id, blob_id) as src:
+                    elfmod.gunzip_to_temp(
+                        src, tmp, cfg.max_module_decompressed, path)
+                with open(tmp, "rb") as f:
+                    return elfmod.validate_elf(f, release, path)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+        with self.open_blob(pkg_id, blob_id) as f:
+            return elfmod.validate_elf(f, release, path)
+
+    def module_index(self, pkg_id, manifest, release, cfg):
+        """Build the validated name -> module record index for a release."""
+        return elfmod.validate_manifest_modules(
+            manifest, release,
+            lambda path, blob_id: self._validate_blob_as_module(
+                pkg_id, path, blob_id, cfg),
+        )
 
     # ---- manifests -------------------------------------------------------
     def load_manifest(self, pkg_id, version):
@@ -436,7 +503,8 @@ class Store:
             raise NotFound("unknown_version", f"{pkg_id} v{version}")
         return row["status"]
 
-    def create_package(self, pkg_id, spool_file, ticket, body_digest, cfg):
+    def create_package(self, pkg_id, spool_file, ticket, body_digest, cfg,
+                       release=None):
         validate_pkg_id(pkg_id)
         with self.package_lock(pkg_id):
             with self._db_lock:
@@ -453,7 +521,7 @@ class Store:
                 )
             version = self._apply(spool_file, pkg_id, base_version=None,
                                   ticket=ticket, body_digest=body_digest,
-                                  cfg=cfg)
+                                  cfg=cfg, release=release)
             with self._db_lock:
                 self._db.execute(
                     "INSERT INTO packages(pkg_id, created_at, retired)"
@@ -462,7 +530,7 @@ class Store:
             return version, False
 
     def submit_patch(self, pkg_id, spool_file, ticket, base_version,
-                     body_digest, cfg):
+                     body_digest, cfg, release=None):
         validate_pkg_id(pkg_id)
         with self.package_lock(pkg_id):
             with self._db_lock:
@@ -503,7 +571,7 @@ class Store:
                 )
             version = self._apply(spool_file, pkg_id, base_version=head,
                                   ticket=ticket, body_digest=body_digest,
-                                  cfg=cfg)
+                                  cfg=cfg, release=release)
             return version, False
 
     def _lookup_ticket(self, pkg_id, ticket):
@@ -512,7 +580,7 @@ class Store:
             (pkg_id, ticket)).fetchone()
 
     def _apply(self, spool_file, pkg_id, base_version, ticket,
-               body_digest, cfg):
+               body_digest, cfg, release=None):
         base_manifest = (
             self.load_manifest(pkg_id, base_version)
             if base_version is not None else None
@@ -524,6 +592,11 @@ class Store:
             spool_file.seek(0)
             parse_archive(spool_file, sink, cfg)
             manifest, new_blobs = sink.finish()
+            # Kernel-module gate: any invalid module rejects the whole order
+            # before a version row or manifest is committed.  The blob
+            # rollback below keeps the previous version byte-identical.
+            if release is not None:
+                self.module_index(pkg_id, manifest, release, cfg)
         except BaseException:
             sink.rollback_blobs()
             raise

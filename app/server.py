@@ -9,9 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from . import writer
+from . import elfmod
 from .config import Config
 from .errors import ApiError, RejectError
-from .store import Store, validate_pkg_id
+from .prune import prune_manifest
+from .store import Store, validate_pkg_id, validate_release
 
 _SPOOL_LOCK = threading.Lock()
 _SPOOL_SEQ = 0
@@ -151,6 +153,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "=" in kv:
                     k, v = kv.split("=", 1)
                     query[k] = v
+        self._query = query
 
         if parts == ["health"]:
             return self._json(200, {"status": "ok"})
@@ -174,8 +177,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"package": parts[1],
                                     "version": version, "retired": True})
         if (len(parts) == 4 and parts[0] == "packages"
-                and parts[2] == "versions" and self.command == "GET"):
-            return self._download(parts[1], parts[3], send_body)
+                and parts[2] == "versions"
+                and self.command in ("GET", "HEAD")):
+            return self._download(parts[1], parts[3],
+                                  send_body=self.command != "HEAD")
         raise ApiError(404, "unknown_route", parsed.path)
 
     @staticmethod
@@ -201,6 +206,25 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad_base_version", raw)
         return int(raw)
 
+    def _release(self, query):
+        """Return the validated release, or None when the param is absent."""
+        if "release" not in query:
+            return None
+        return validate_release(query.get("release"))
+
+    def _modules(self, query):
+        """Parse the comma-separated ``modules`` parameter for downloads."""
+        if "modules" not in query:
+            return None
+        raw = query.get("modules") or ""
+        names = [part.strip() for part in raw.split(",")]
+        names = [name for name in names if name]
+        if not names:
+            raise RejectError(
+                "missing_modules",
+                detail="modules must list at least one comma-separated name")
+        return names
+
     # ---- endpoints -------------------------------------------------------
     def _create_package(self, query):
         validate_pkg_id(query.get("pkg", "")) if "pkg" in query else None
@@ -208,11 +232,12 @@ class Handler(BaseHTTPRequestHandler):
         if not pkg_id:
             raise ApiError(400, "missing_pkg",
                            "use POST /packages?pkg=<id>")
+        release = self._release(query)
         spool_path, digest, size = self._read_spool()
         ticket = self._ticket(query)
         with open(spool_path, "rb") as f:
             version, replayed = self.store.create_package(
-                pkg_id, f, ticket, digest, self.cfg)
+                pkg_id, f, ticket, digest, self.cfg, release=release)
         self._json(201 if not replayed else 200, {
             "package": pkg_id, "version": version,
             "head": version, "replayed": replayed,
@@ -221,6 +246,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _submit_patch(self, pkg_id, query):
         validate_pkg_id(pkg_id)
+        release = self._release(query)
         spool_path, digest, size = self._read_spool()
         ticket = self._ticket(query)
         if not ticket:
@@ -229,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         base = self._base_version(query)
         with open(spool_path, "rb") as f:
             version, replayed = self.store.submit_patch(
-                pkg_id, f, ticket, base, digest, self.cfg)
+                pkg_id, f, ticket, base, digest, self.cfg, release=release)
         self._json(201 if not replayed else 200, {
             "package": pkg_id, "version": version,
             "head": version, "replayed": replayed,
@@ -246,14 +272,46 @@ class Handler(BaseHTTPRequestHandler):
 
     def _download(self, pkg_id, raw_version, send_body):
         validate_pkg_id(pkg_id)
+        release = self._release(self._query)
+        modules = self._modules(self._query)
+        if release is not None and modules is None:
+            raise RejectError(
+                "missing_modules",
+                detail="release downloads require a comma-separated modules"
+                       " parameter")
+        if release is None and modules is not None:
+            raise RejectError(
+                "missing_release",
+                detail="modules requires release=<r> on version downloads")
         if raw_version == "latest":
             version = self.store.head_version(pkg_id)
         else:
             version = self._parse_version(raw_version)
 
         with self.store.pinned_version(pkg_id, version) as manifest:
+            export_manifest = manifest
+            extra_headers = {}
+            if release is not None:
+                # The whole release tree is validated first; invalid modules,
+                # missing targets and dependency failures all surface as 422
+                # before any response byte is sent.
+                index = self.store.module_index(
+                    pkg_id, manifest, release, self.cfg)
+                missing = [name for name in modules if name not in index]
+                if missing:
+                    raise RejectError(
+                        "module_target_missing",
+                        path=f"lib/modules/{release}/",
+                        detail=f"requested module(s) not found: "
+                               f"{','.join(missing)}")
+                kept = elfmod.dependency_closure(index, modules)
+                export_manifest = prune_manifest(
+                    manifest, release, kept, index)
+                extra_headers["X-Release"] = release
+                extra_headers["X-Modules"] = ",".join(sorted(kept))
+
             total = writer.measure(
-                manifest,
+                export_manifest,
                 lambda blob_id: self.store.blob_size(pkg_id, blob_id),
             )
             self.send_response(200)
@@ -264,12 +322,14 @@ class Handler(BaseHTTPRequestHandler):
                 f'attachment; filename="{pkg_id}-v{version}.cpio"')
             self.send_header("X-Package", pkg_id)
             self.send_header("X-Version", str(version))
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
             self.end_headers()
             if not send_body or self.command == "HEAD":
                 return
             produced = 0
             for chunk in writer.stream(
-                    manifest,
+                    export_manifest,
                     lambda blob_id: self.store.open_blob(pkg_id, blob_id),
                     self.cfg.io_chunk):
                 self.wfile.write(chunk)

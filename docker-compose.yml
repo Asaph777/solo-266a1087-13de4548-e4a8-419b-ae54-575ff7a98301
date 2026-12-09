@@ -11,6 +11,8 @@ services:
       PORT: "8080"
       MAX_UPLOAD_BYTES: "1073741824"
       MAX_DECOMPRESSED_SEGMENT: "268435456"
+      MAX_MODULE_BYTES: "268435456"
+      MAX_MODULE_DECOMPRESSED: "268435456"
     volumes:
       - newc-data:/data
     healthcheck:

@@ -30,6 +30,11 @@ class Config:
         self.max_entries = _env_int("MAX_ENTRIES", 1_000_000)
         self.max_name_bytes = _env_int("MAX_NAME_BYTES", 4096)
         self.max_target_bytes = _env_int("MAX_TARGET_BYTES", 4096)
+        # Kernel-module (.ko / .ko.gz) validation ceilings.  The compressed
+        # size bounds blob reads; the decompressed ceiling blocks gzip bombs.
+        self.max_module_bytes = _env_int("MAX_MODULE_BYTES", 256 << 20)
+        self.max_module_decompressed = _env_int(
+            "MAX_MODULE_DECOMPRESSED", 256 << 20)
         self.io_chunk = _env_int("IO_CHUNK", 64 * 1024)
 
     def ensure_dirs(self):
